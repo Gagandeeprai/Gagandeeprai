@@ -1,19 +1,14 @@
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
 import { Octokit } from "@octokit/rest";
 import { graphql } from "@octokit/graphql";
-import { getLocalDateString } from "./utils.js";
 
 // Load configuration
 const USERNAME = "Gagandeeprai";
 const TZ_OFFSET = parseFloat(process.env.TIMEZONE_OFFSET || "5.5"); // IST Default
 const CACHE_DIR = path.join(process.cwd(), "cache");
 const CACHE_FILE = path.join(CACHE_DIR, "analytics.json");
-
-// Ensure Cache Directory Exists
-if (!fs.existsSync(CACHE_DIR)) {
-  fs.mkdirSync(CACHE_DIR, { recursive: true });
-}
 
 interface UserProfile {
   name: string;
@@ -59,7 +54,279 @@ interface AnalyticsDatabase {
 }
 
 
+export interface CalendarDayInput {
+  date: string;
+  contributionCount: number;
+  contributionLevel?: string | number;
+}
+
+export interface CalendarWeekInput {
+  contributionDays?: CalendarDayInput[];
+}
+
+export type GraphqlClient = (query: string, variables?: Record<string, unknown>) => Promise<any>;
+
+const REPOSITORY_FIELDS = `
+  name
+  isFork
+  isArchived
+  isPrivate
+  stargazerCount
+  forkCount
+  languages(first: 100, orderBy: {field: SIZE, direction: DESC}) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    edges {
+      size
+      node {
+        name
+        color
+      }
+    }
+  }
+`;
+
+const INITIAL_PROFILE_QUERY = `
+  query($username: String!) {
+    user(login: $username) {
+      name
+      login
+      followers { totalCount }
+      following { totalCount }
+      starredRepositories { totalCount }
+      repositories(first: 100, ownerAffiliations: OWNER, orderBy: {field: CREATED_AT, direction: DESC}) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          ${REPOSITORY_FIELDS}
+        }
+      }
+      contributionsCollection {
+        contributionCalendar {
+          totalContributions
+          weeks {
+            contributionDays {
+              date
+              contributionCount
+              contributionLevel
+            }
+          }
+          months {
+            name
+            year
+            firstDay
+            totalWeeks
+          }
+        }
+      }
+    }
+  }
+`;
+
+const REPOS_PAGE_QUERY = `
+  query($username: String!, $repoCursor: String!) {
+    user(login: $username) {
+      repositories(first: 100, after: $repoCursor, ownerAffiliations: OWNER, orderBy: {field: CREATED_AT, direction: DESC}) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          ${REPOSITORY_FIELDS}
+        }
+      }
+    }
+  }
+`;
+
+const REPO_LANGUAGES_PAGE_QUERY = `
+  query($owner: String!, $name: String!, $langCursor: String!) {
+    repository(owner: $owner, name: $name) {
+      languages(first: 100, after: $langCursor, orderBy: {field: SIZE, direction: DESC}) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        edges {
+          size
+          node {
+            name
+            color
+          }
+        }
+      }
+    }
+  }
+`;
+
+/**
+ * Fetch user profile, contribution calendar, all owned repositories (paginated),
+ * and all language edges for active non-fork repositories.
+ */
+export async function fetchProfileAndRepositories(
+  graphqlClient: GraphqlClient,
+  username: string
+): Promise<{ userNode: any; repoNodes: any[] }> {
+  const initialResponse: any = await graphqlClient(INITIAL_PROFILE_QUERY, { username });
+  const userNode = initialResponse.user;
+  const repoNodes: any[] = [...(userNode.repositories?.nodes || [])];
+  let repoPageInfo = userNode.repositories?.pageInfo;
+
+  while (repoPageInfo?.hasNextPage && repoPageInfo?.endCursor) {
+    const nextPage: any = await graphqlClient(REPOS_PAGE_QUERY, {
+      username,
+      repoCursor: repoPageInfo.endCursor,
+    });
+    const nextRepos = nextPage?.user?.repositories;
+    repoNodes.push(...(nextRepos?.nodes || []));
+    repoPageInfo = nextRepos?.pageInfo;
+  }
+
+  for (const repo of repoNodes) {
+    if (repo.isFork || repo.isArchived) continue;
+    let langPageInfo = repo.languages?.pageInfo;
+    const langEdges = [...(repo.languages?.edges || [])];
+
+    while (langPageInfo?.hasNextPage && langPageInfo?.endCursor) {
+      const nextLangPage: any = await graphqlClient(REPO_LANGUAGES_PAGE_QUERY, {
+        owner: username,
+        name: repo.name,
+        langCursor: langPageInfo.endCursor,
+      });
+      const nextLangs = nextLangPage?.repository?.languages;
+      langEdges.push(...(nextLangs?.edges || []));
+      langPageInfo = nextLangs?.pageInfo;
+    }
+
+    repo.languages = {
+      ...(repo.languages || {}),
+      edges: langEdges,
+    };
+  }
+
+  return { userNode, repoNodes };
+}
+
+/**
+ * Aggregate stars received, public repository count, and language byte percentages.
+ */
+export function aggregateRepositoryStats(repoNodes: any[]): {
+  languages: LanguageInfo[];
+  starsReceived: number;
+  publicRepos: number;
+} {
+  const languageBytes: Record<string, { color: string; bytes: number }> = {};
+  let totalLanguageBytes = 0;
+  let starsReceived = 0;
+  let publicRepos = 0;
+
+  for (const repo of repoNodes) {
+    if (!repo.isFork) {
+      starsReceived += repo.stargazerCount || 0;
+      if (!repo.isPrivate) {
+        publicRepos += 1;
+      }
+    }
+
+    // Aggregate languages only for active, owned repositories
+    if (repo.isFork || repo.isArchived) continue;
+
+    const langEdges = repo.languages?.edges || [];
+    for (const edge of langEdges) {
+      const name = edge.node.name;
+      const color = edge.node.color || "#cccccc";
+      const size = edge.size || 0;
+
+      if (!languageBytes[name]) {
+        languageBytes[name] = { color, bytes: 0 };
+      }
+      languageBytes[name].bytes += size;
+      totalLanguageBytes += size;
+    }
+  }
+
+  const languages: LanguageInfo[] = Object.keys(languageBytes)
+    .map((name) => {
+      const info = languageBytes[name];
+      return {
+        name,
+        color: info.color,
+        bytes: info.bytes,
+        percentage: totalLanguageBytes > 0 ? (info.bytes / totalLanguageBytes) * 100 : 0,
+      };
+    })
+    .sort((a, b) => b.bytes - a.bytes);
+
+  return { languages, starsReceived, publicRepos };
+}
+
+/**
+ * Read existing cached daily contributions without failing on missing or corrupt files.
+ */
+export function readCachedContributions(cacheFile: string): Record<string, number> {
+  if (!fs.existsSync(cacheFile)) {
+    return {};
+  }
+
+  try {
+    const cachedDb: Partial<AnalyticsDatabase> = JSON.parse(fs.readFileSync(cacheFile, "utf-8"));
+    return cachedDb.contributions || {};
+  } catch {
+    console.warn("Could not read analytics cache database, starting fresh.");
+    return {};
+  }
+}
+
+/**
+ * Merge returned calendar days into existing contributions.
+ * On rebuild, preserves cached dates strictly older than the returned window
+ * while reconciling dates from the start of the returned window onward.
+ */
+export function mergeContributions(
+  existingContributions: Record<string, number>,
+  calendarWeeks: CalendarWeekInput[],
+  isRebuild: boolean
+): Record<string, number> {
+  const returnedDays: CalendarDayInput[] = [];
+  for (const week of calendarWeeks) {
+    for (const day of week.contributionDays || []) {
+      returnedDays.push(day);
+    }
+  }
+
+  let earliestReturnedDate: string | null = null;
+  for (const day of returnedDays) {
+    if (earliestReturnedDate === null || day.date < earliestReturnedDate) {
+      earliestReturnedDate = day.date;
+    }
+  }
+
+  const merged: Record<string, number> = {};
+
+  for (const [date, count] of Object.entries(existingContributions)) {
+    if (earliestReturnedDate === null || !isRebuild || date < earliestReturnedDate) {
+      merged[date] = count;
+    }
+  }
+
+  for (const day of returnedDays) {
+    merged[day.date] = day.contributionCount;
+  }
+
+  return Object.fromEntries(
+    Object.entries(merged).sort(([a], [b]) => a.localeCompare(b))
+  );
+}
+
 async function run() {
+  if (!fs.existsSync(CACHE_DIR)) {
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
+  }
+
   const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
   if (!token) {
     console.error("Error: GITHUB_TOKEN or GH_TOKEN environment variable is required.");
@@ -76,58 +343,9 @@ async function run() {
   console.log(`Starting fetch pipeline for user: ${USERNAME} (TZ Offset: ${TZ_OFFSET})`);
 
   try {
-    // 1. Fetch main GraphQL bundle (user profile, repos, and recent contributions calendar)
+    // 1. Fetch main GraphQL bundle (user profile, paginated repos, and recent contributions calendar)
     console.log("Fetching profile, repository, and calendar details via GraphQL...");
-    const gqlResponse: any = await graphqlWithAuth(`
-      query($username: String!) {
-        user(login: $username) {
-          name
-          login
-          followers { totalCount }
-          following { totalCount }
-          starredRepositories { totalCount }
-          repositories(first: 100, ownerAffiliations: OWNER, orderBy: {field: CREATED_AT, direction: DESC}) {
-            nodes {
-              name
-              isFork
-              isArchived
-              stargazerCount
-              forkCount
-              languages(first: 10, orderBy: {field: SIZE, direction: DESC}) {
-                edges {
-                  size
-                  node {
-                    name
-                    color
-                  }
-                }
-              }
-            }
-          }
-          contributionsCollection {
-            contributionCalendar {
-              totalContributions
-              weeks {
-                contributionDays {
-                  date
-                  contributionCount
-                  contributionLevel
-                }
-              }
-              months {
-                name
-                year
-                firstDay
-                totalWeeks
-              }
-            }
-          }
-        }
-      }
-    `, { username: USERNAME });
-
-    const userNode = gqlResponse.user;
-    const repoNodes = userNode.repositories.nodes || [];
+    const { userNode, repoNodes } = await fetchProfileAndRepositories(graphqlWithAuth, USERNAME);
 
     // 2. Fetch all-time issues and PRs via GraphQL search (exceeds individual collection limits)
     console.log("Fetching all-time PR and Issue counts via Search API...");
@@ -160,73 +378,21 @@ async function run() {
       totalCommits = userNode.contributionsCollection.contributionCalendar.totalContributions;
     }
 
-    // 4. Parse Repository Languages (calculate total bytes, exclude forks and archived repositories)
+    // 4. Parse Repository Languages & Stars (calculate total bytes, exclude forks and archived repositories)
     console.log("Analyzing language sizes across non-fork, non-archived repositories...");
-    const languageBytes: Record<string, { color: string; bytes: number }> = {};
-    let totalLanguageBytes = 0;
-    let starsReceived = 0;
-
-    repoNodes.forEach((repo: any) => {
-      // Aggregate stars received
-      if (!repo.isFork) {
-        starsReceived += repo.stargazerCount || 0;
-      }
-
-      // Aggregate languages only for active, owned repositories
-      if (repo.isFork || repo.isArchived) return;
-
-      const langEdges = repo.languages?.edges || [];
-      langEdges.forEach((edge: any) => {
-        const name = edge.node.name;
-        const color = edge.node.color || "#cccccc";
-        const size = edge.size || 0;
-
-        if (!languageBytes[name]) {
-          languageBytes[name] = { color, bytes: 0 };
-        }
-        languageBytes[name].bytes += size;
-        totalLanguageBytes += size;
-      });
-    });
-
-    const languages: LanguageInfo[] = Object.keys(languageBytes)
-      .map((name) => {
-        const info = languageBytes[name];
-        return {
-          name,
-          color: info.color,
-          bytes: info.bytes,
-          percentage: totalLanguageBytes > 0 ? (info.bytes / totalLanguageBytes) * 100 : 0,
-        };
-      })
-      .sort((a, b) => b.bytes - a.bytes);
+    const { languages, starsReceived, publicRepos } = aggregateRepositoryStats(repoNodes);
 
     // 5. Consolidate and Merge Contributions Calendar with existing local cache database
     console.log("Processing and caching daily contributions calendar...");
-    let contributionsCache: Record<string, number> = {};
-
     const isRebuild = process.argv.includes("--rebuild");
+    const existingContributions = readCachedContributions(CACHE_FILE);
 
-    // Load current cache if exists (and --rebuild is not specified)
-    if (fs.existsSync(CACHE_FILE) && !isRebuild) {
-      try {
-        const cachedDb: AnalyticsDatabase = JSON.parse(fs.readFileSync(CACHE_FILE, "utf-8"));
-        contributionsCache = cachedDb.contributions || {};
-      } catch (e) {
-        console.warn("Could not read analytics cache database, starting fresh.");
-      }
-    } else if (isRebuild) {
-      console.log("Rebuild flag active. Skipping cached contributions for a clean fetch.");
+    if (isRebuild) {
+      console.log("Rebuild flag active. Refreshing returned calendar window while preserving older cached history.");
     }
 
-    // Merge recent calendar days
     const calendarWeeks = userNode.contributionsCollection.contributionCalendar.weeks || [];
-    calendarWeeks.forEach((week: any) => {
-      const days = week.contributionDays || [];
-      days.forEach((day: any) => {
-        contributionsCache[day.date] = day.contributionCount;
-      });
-    });
+    const contributionsCache = mergeContributions(existingContributions, calendarWeeks, isRebuild);
 
     // 6. Approximate Productive Time (commit/event distribution by hour)
     console.log("Approximating productive hours from user event timeline...");
@@ -263,7 +429,7 @@ async function run() {
       following: userNode.following.totalCount,
       starsGiven: userNode.starredRepositories.totalCount,
       starsReceived,
-      publicRepos: userNode.repositories.nodes.filter((r: any) => !r.isFork).length,
+      publicRepos,
       totalCommits,
       totalIssues: issueSearch.search.issueCount,
       totalPRs: prSearch.search.issueCount,
@@ -304,4 +470,16 @@ async function run() {
   }
 }
 
-run();
+function isMainModule(): boolean {
+  const entryPath = process.argv[1];
+  if (!entryPath) return false;
+  try {
+    return fs.realpathSync(entryPath) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  run();
+}

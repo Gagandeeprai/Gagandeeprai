@@ -30,35 +30,6 @@ export function escapeXml(str: string): string {
 }
 
 /**
- * Get date string (YYYY-MM-DD) adjusted for a specific timezone offset in hours.
- */
-export function getLocalDateString(date: Date, offsetHours: number): string {
-  const utc = date.getTime() + date.getTimezoneOffset() * 60000;
-  const localDate = new Date(utc + 3600000 * offsetHours);
-  const yyyy = localDate.getFullYear();
-  const mm = String(localDate.getMonth() + 1).padStart(2, "0");
-  const dd = String(localDate.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
-}
-
-/**
- * Calculate dates in range from start to end (inclusive) as YYYY-MM-DD array.
- */
-export function getDateRange(startDateStr: string, endDateStr: string): string[] {
-  const dates: string[] = [];
-  const start = new Date(startDateStr);
-  const end = new Date(endDateStr);
-  
-  for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, "0");
-    const dd = String(d.getDate()).padStart(2, "0");
-    dates.push(`${yyyy}-${mm}-${dd}`);
-  }
-  return dates;
-}
-
-/**
  * Get SHA-256 hash of a string.
  */
 export function getHash(content: string): string {

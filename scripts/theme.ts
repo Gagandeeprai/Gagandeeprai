@@ -4,9 +4,7 @@ export interface Theme {
   accent: string;
   text: string;
   textMuted: string;
-  textYellow: string;
   textOrange: string;
-  textGreen: string;
   gridColors: string[];
 }
 
@@ -16,9 +14,7 @@ export const theme: Theme = {
   accent: "#58a6ff",
   text: "#c9d1d9",
   textMuted: "#8b949e",
-  textYellow: "#e3b341",
   textOrange: "#f0883e",
-  textGreen: "#39d353",
   gridColors: [
     "#161b22", // L0: None
     "#0e4429", // L1: Low

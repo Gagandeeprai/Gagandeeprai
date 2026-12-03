@@ -127,60 +127,6 @@ export class Widgets {
   }
 
   /**
-   * Renders a circular donut chart with a legend.
-   */
-  public static renderDonutChart(
-    x: number,
-    y: number,
-    radius: number,
-    strokeWidth: number,
-    items: Array<{ percentage: number; color: string; label: string }>
-  ): string {
-    const list: string[] = [];
-    const size = radius * 2 + strokeWidth * 2;
-    const center = radius + strokeWidth;
-    const circumference = 2 * Math.PI * radius;
-    
-    let accumulatedPercentage = 0;
-    
-    list.push(`<!-- Circular Chart Graph -->
-    <g transform="translate(${x}, ${y})">
-      <circle cx="${center}" cy="${center}" r="${radius}" fill="none" stroke="#1f242c" stroke-width="${strokeWidth}" />`);
-
-    items.forEach((item) => {
-      if (item.percentage <= 0) return;
-      const strokeDashArray = `${((item.percentage / 100) * circumference).toFixed(1)} ${circumference.toFixed(1)}`;
-      const strokeDashOffset = (-1 * (accumulatedPercentage / 100) * circumference).toFixed(1);
-      
-      list.push(`      <circle class="fade-in" cx="${center}" cy="${center}" r="${radius}" fill="none" 
-        stroke="${item.color}" stroke-width="${strokeWidth}" 
-        stroke-dasharray="${strokeDashArray}" stroke-dashoffset="${strokeDashOffset}" 
-        transform="rotate(-90 ${center} ${center})" />`);
-      
-      accumulatedPercentage += item.percentage;
-    });
-
-    list.push(`    </g>`);
-
-    // Legend
-    list.push(`    <!-- Legend Column -->
-    <g transform="translate(${x + size + 25}, ${y + 15})">`);
-    items.forEach((item, index) => {
-      const legY = index * 20;
-      const cleanLabel = escapeXml(item.label);
-      const valStr = `${item.percentage.toFixed(1)}%`;
-      list.push(`      <g transform="translate(0, ${legY})">
-        <rect x="0" y="-8" width="10" height="10" rx="2" fill="${item.color}" />
-        <text class="text-main" x="18" y="0">${cleanLabel}</text>
-        <text class="text-mute mono" x="150" y="0">${valStr}</text>
-      </g>`);
-    });
-    list.push(`    </g>`);
-
-    return list.join("\n");
-  }
-
-  /**
    * Renders a vertical histogram for hourly/daily activity.
    */
   public static renderBarHistogram(
